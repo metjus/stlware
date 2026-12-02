@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import { PaintMesh, joinMeshes } from '../src/core/mesh';
 import { openEdges } from '../src/core/split';
-import { CreaseSnapper, OVERLAP_DEFAULTS, cleanStroke, cutByCurve, fitCurve, heightAt, selfCrossing, wrapLoop, type CurveFit } from '../src/core/curvecut';
+import { CreaseSnapper, OVERLAP_DEFAULTS, cleanStroke, cutByCurve, fitCurve, heightAt, selfCrossing, traceEdgeLoop, wrapLoop, type CurveFit } from '../src/core/curvecut';
 import type { V3 } from '../src/core/cap';
 
 /** A turned figurine round Z: body (r 15), neck (r 6, z 32..40), head (r 12). */
@@ -157,5 +157,22 @@ describe('curved cut', () => {
     const inner = s.pts.slice(3, -3);
     expect(Math.max(...inner.map((q) => Math.abs(q[1])))).toBeLessThan(0.15); // the wobble is gone
     for (const [a, b] of [[s.pts[0], pts[0]], [s.pts[s.pts.length - 1], pts[pts.length - 1]]]) for (let k = 0; k < 3; k++) expect(a[k]).toBeCloseTo(b[k], 6);
+  });
+
+  it('follows the edge all the way round when clicked next to it', () => {
+    const pm = figurine();
+    // a neck face facing -Y just above the shoulder edge (r 6 at z 32)
+    const P = pm.positions, I = pm.index, fn = pm.normals();
+    let face = -1;
+    for (let f = 0; f < pm.faceCount && face < 0; f++) {
+      const z = (P[3 * I[3 * f] + 2] + P[3 * I[3 * f + 1] + 2] + P[3 * I[3 * f + 2] + 2]) / 3;
+      if (z > 32 && z < 40 && fn[3 * f + 1] < -0.95) face = f;
+    }
+    const loop = traceEdgeLoop(pm, [0, -6, 32.3], face, 1)!;
+    expect(loop).not.toBeNull();
+    for (const q of loop.pts) expect(q[2]).toBeCloseTo(32, 0);
+    expect(loop.pts.length).toBeGreaterThanOrEqual(64);
+    // far from any edge: nothing to follow
+    expect(traceEdgeLoop(pm, [0, -6, 36], face, 1)).toBeNull();
   });
 });
