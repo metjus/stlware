@@ -186,7 +186,11 @@
           <div id="curveBox" hidden>
           <section class="panel">
             <h2><span data-i18n="curveTitle"></span><span class="beta" data-i18n-title="betaHint">beta</span></h2>
-            <p class="note" data-i18n="curveIntro"></p>
+            <ol class="steps">
+              <li data-i18n="curveStep1"></li>
+              <li data-i18n="curveStep2"></li>
+              <li data-i18n="curveStep3"></li>
+            </ol>
             <label class="check" data-i18n-title="curveSnapHint"><input type="checkbox" id="curveSnap" /><span data-i18n="curveSnap"></span></label>
             <p class="note" data-i18n="curveSnapHint"></p>
             <div class="inline section-btns">
@@ -197,10 +201,10 @@
           </section>
           <section class="panel">
             <h2 data-i18n="overlapTitle"></h2>
-            <div class="seg" id="overlapStyle">
-              <button data-style="plug" data-i18n="overlapPlug"></button>
-              <button data-style="ring" data-i18n="overlapRing"></button>
-              <button data-style="none" data-i18n="overlapNone"></button>
+            <div class="seg joint" id="overlapStyle">
+              <button data-style="plug"><svg viewBox="0 0 40 28" aria-hidden="true"><path class="lo" d="M3 26V16h12v-6h10v6h12v10z"/><path class="hi" d="M3 2v11h9.5V7.5h15V13H37V2z"/></svg><span data-i18n="overlapPlug"></span></button>
+              <button data-style="ring"><svg viewBox="0 0 40 28" aria-hidden="true"><path class="lo" d="M3 26V16h4v-6h3v6h20v-6h3v6h4v10z"/><path class="hi" d="M3 2v11h1.5V7.5h8V13h15V7.5h8V13H37V2z"/></svg><span data-i18n="overlapRing"></span></button>
+              <button data-style="none"><svg viewBox="0 0 40 28" aria-hidden="true"><path class="lo" d="M3 26V16h34v10z"/><path class="hi" d="M3 2v11h34V2z"/></svg><span data-i18n="overlapNone"></span></button>
             </div>
             <p class="note" id="overlapNote"></p>
             <div id="overlapBox">
