@@ -17,7 +17,7 @@ import { FILAMENTS } from './core/filaments';
 import { Viewer, MAX_COLOURS, type Hit } from './viewer';
 import { anglesOfNormal, cutByPlane, inSection, normalFromAngles, planeFrame, planeSections, roomAt, sectionPole, type CutPlane, type CutResult, type P2, type Section } from './core/planecut';
 import type { V3 } from './core/cap';
-import { CreaseSnapper, OVERLAP_DEFAULTS, bridgeGaps, cleanStroke, curveCutterMesh, cutByCurve, fitCurve, wrapLoop, type CurveFit, type OverlapOptions } from './core/curvecut';
+import { CreaseSnapper, OVERLAP_DEFAULTS, bridgeGaps, cleanStroke, curveCutterMesh, cutByCurve, fitCurve, prepareCurveTools, traceEdgeLoop, wrapLoop, type CurveFit, type OverlapOptions, type SurfaceLine } from './core/curvecut';
 import earcut from 'earcut';
 import { t, applyStatic } from './i18n';
 import { track } from './analytics';
@@ -1807,6 +1807,7 @@ const curve = {
   drawing: null as Stroke | null,
   /** While drawing: the line is on an edge (it stays there until the cursor moves well away). */
   snapped: false,
+  prepared: null as PaintMesh | null,
   /** Where the press started (a press that hardly moves is a click: the line wraps round there). */
   down: null as { x: number; y: number; raw: { p: V3; face: number } } | null,
   /** The mesh the line was drawn on; a line drawn on an earlier mesh comes back with it (undo of a cut). */
@@ -1848,6 +1849,12 @@ function syncCurve() {
     if (curve.saved.size > 8) curve.saved.delete(curve.saved.keys().next().value!);
     updateCurveFit();
   }
+  // the edge and ray lookups take a moment on a big model: do them now, not on the first click
+  const m = state.mesh;
+  if (m && curveActive() && curve.prepared !== m) {
+    curve.prepared = m;
+    window.setTimeout(() => state.mesh === m && prepareCurveTools(m), 50);
+  }
   drawCurve(true);
 }
 
@@ -1869,6 +1876,7 @@ function updateCurveFit() {
 function drawCurve(withSurface = false) {
   if (!curveActive()) {
     viewer.setCurve(null, null);
+    viewer.setCurveGhost(null);
     return;
   }
   const strokes = [...curve.line, ...(curve.drawing ? [curve.drawing] : [])];
@@ -1965,9 +1973,19 @@ function pushHistory() {
   curve.redo = [];
 }
 
-/** One click: the line wraps round the model through that point. */
+/**
+ * The line a click at `p` makes: along the sharp edge or fold right next to it all the way
+ * round (an arm out of a sleeve), or else straight round the model through the point.
+ */
+function clickLine(p: V3, face: number): SurfaceLine | null {
+  const m = state.mesh!;
+  const radius = 10 / Math.max(1e-6, viewer.pixelsPerMm(new THREE.Vector3(...p)));
+  return traceEdgeLoop(m, p, face, radius) ?? wrapLoop(m, p, face);
+}
+
+/** One click: the line goes round the model there (see clickLine). */
 function wrapAt(p: V3, face: number) {
-  const loop = wrapLoop(state.mesh!, p, face);
+  const loop = clickLine(p, face);
   if (!loop) {
     toast(t.curveWrapFailed, true);
     drawCurve();
@@ -1976,6 +1994,43 @@ function wrapAt(p: V3, face: number) {
   pushHistory();
   curve.line = [loop];
   curveChanged();
+}
+
+/**
+ * The faint line under the cursor: what a click there would make. Not shown while the
+ * cursor is on the line (a drag from there reshapes it).
+ */
+let ghostTimer = 0, ghostKey = '';
+function setGhost(l: SurfaceLine | null) {
+  ghostKey = l ? ghostKey : '';
+  viewer.setCurveGhost(l ? Float32Array.from(l.pts.flatMap((q, i) => {
+    const b = state.mesh!.bounds();
+    const lift = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) * 0.0015;
+    return [q[0] + l.nrm[i][0] * lift, q[1] + l.nrm[i][1] * lift, q[2] + l.nrm[i][2] * lift];
+  })) : null);
+}
+function scheduleGhost(at: { p: V3; face: number } | null) {
+  clearTimeout(ghostTimer);
+  if (!at || !curveActive()) {
+    setGhost(null);
+    return;
+  }
+  const line = linePoints();
+  if (line.length) {
+    const tol = 28 / Math.max(1e-6, viewer.pixelsPerMm(new THREE.Vector3(...at.p)));
+    if (line.some((q) => dist3(q, at.p) < tol)) {
+      setGhost(null);
+      return;
+    }
+  }
+  ghostTimer = window.setTimeout(() => {
+    if (!curveActive() || curve.drawing) return;
+    const l = clickLine(at.p, at.face);
+    const key = l ? `${l.pts.length}:${l.pts[0].join(',')}` : '';
+    if (key === ghostKey && key) return;
+    ghostKey = key;
+    setGhost(l);
+  }, 60);
 }
 
 /** Mean distance from points of `s` to the polyline `arc`. */
@@ -2095,6 +2150,8 @@ canvas.addEventListener(
     const focused = document.activeElement as HTMLElement | null;
     if (focused && focused !== document.body && focused.matches('input, select, textarea')) focused.blur();
     canvas.setPointerCapture(e.pointerId);
+    clearTimeout(ghostTimer);
+    setGhost(null);
     curve.snapped = false;
     curve.drawing = { pts: [pt.p], nrm: [pt.n], cols: [pt.col] };
     curve.down = { x: e.clientX, y: e.clientY, raw: curvePoint(e, false)! };
@@ -2108,8 +2165,10 @@ canvas.addEventListener('pointermove', (e) => {
     if (e.buttons) return;
     const hit = viewer.raycast(e.clientX, e.clientY);
     viewer.showRing(hit, hit ? 6 / Math.max(1e-6, viewer.pixelsPerMm(hit.point)) : 0, '#ff3b1f');
+    scheduleGhost(hit ? { p: [hit.point.x, hit.point.y, hit.point.z], face: hit.face } : null);
     return;
   }
+  setGhost(null);
   const pt = curvePoint(e);
   if (!pt) return;
   const s = curve.drawing;
@@ -2139,6 +2198,10 @@ const endCurveStroke = (e: PointerEvent) => {
   addStroke(s);
 };
 canvas.addEventListener('pointerup', endCurveStroke);
+canvas.addEventListener('pointerleave', () => {
+  clearTimeout(ghostTimer);
+  if (curveActive()) setGhost(null);
+});
 canvas.addEventListener('pointercancel', endCurveStroke);
 canvas.addEventListener('lostpointercapture', endCurveStroke);
 

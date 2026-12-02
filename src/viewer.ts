@@ -208,7 +208,7 @@ export class Viewer {
     this.renderer.domElement.style.height = '100%';
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    for (const m of this.lineMaterials) m.resolution.set(w, h);
+    for (const m of [...this.lineMaterials, ...this.ghostMaterials]) m.resolution.set(w, h);
     this.invalidate();
   }
 
@@ -736,6 +736,33 @@ export class Viewer {
       add(pts, 0xff5a3c, 2, 0.35, false, false, 8);
       add(pts, 0xff3b1f, 3.5, 1, true, false, 9);
       if (n > 2) add([...pts.slice(-3), ...pts.slice(0, 3)], 0xffd27a, 2, 0.9, false, true, 9);
+    }
+    this.invalidate();
+  }
+
+  private lineGhost = new THREE.Group();
+  private ghostMaterials: LineMaterial[] = [];
+
+  /** The line a click would make here (model space, closed), shown faint before the click. null hides it. */
+  setCurveGhost(line: Float32Array | null) {
+    this.clearGroup(this.lineGhost);
+    this.ghostMaterials = [];
+    if (!this.lineGhost.parent) this.root.add(this.lineGhost);
+    if (line && line.length >= 6) {
+      const w = this.container.clientWidth || 1, h = this.container.clientHeight || 1;
+      const pts = Array.from(line);
+      pts.push(pts[0], pts[1], pts[2]);
+      for (const [opacity, depthTest, width] of [[0.35, false, 2], [0.95, true, 3]] as const) {
+        const g = new LineGeometry();
+        g.setPositions(pts);
+        const mat = new LineMaterial({ color: 0xfff1d6, linewidth: width, transparent: true, opacity, depthTest, dashed: true, dashSize: 2, gapSize: 1.2 });
+        mat.resolution.set(w, h);
+        this.ghostMaterials.push(mat);
+        const l = new Line2(g, mat);
+        l.computeLineDistances();
+        l.renderOrder = 7;
+        this.lineGhost.add(l);
+      }
     }
     this.invalidate();
   }

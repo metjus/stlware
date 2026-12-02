@@ -926,3 +926,311 @@ export function cleanStroke(s: SurfaceLine, window: number, pm?: PaintMesh): Sur
   }
   return { pts: cur, nrm: en, cols: ec };
 }
+
+/** The edges round each vertex, and how sharply the surface bends at each vertex. */
+interface EdgeGraph {
+  /** Edge e joins vertices a[e] and b[e]. */
+  a: Uint32Array;
+  b: Uint32Array;
+  /** Edges round each vertex (CSR). */
+  start: Uint32Array;
+  list: Uint32Array;
+  /**
+   * Bend at each vertex: how far it sits off the middle of its neighbours (along its normal),
+   * over the length of its edges, blurred a little. High on a sharp edge and in a fold (where
+   * an arm comes out of a sleeve), low on flat and gently curved surface, whatever the mesh
+   * resolution.
+   */
+  bend: Float32Array;
+  /** Angle between the two faces at each edge (radians). */
+  angle: Float32Array;
+  /** A bend well above most of the model's: from here on it counts as an edge or fold. */
+  sharp: number;
+}
+const edgeGraphs = new WeakMap<PaintMesh, EdgeGraph>();
+
+function edgeGraph(pm: PaintMesh): EdgeGraph {
+  const done = edgeGraphs.get(pm);
+  if (done) return done;
+  const I = pm.index, P = pm.positions, nb = pm.neighbours(), fn = pm.normals(), fa = pm.areas(), V = pm.vertexCount;
+  const A: number[] = [], B: number[] = [], ang: number[] = [];
+  for (let f = 0; f < pm.faceCount; f++) {
+    for (let e = 0; e < 3; e++) {
+      const g = nb[3 * f + e];
+      if (g >= 0 && g < f) continue; // once per edge
+      A.push(I[3 * f + e]);
+      B.push(I[3 * f + ((e + 1) % 3)]);
+      const d = g < 0 ? 1 : fn[3 * f] * fn[3 * g] + fn[3 * f + 1] * fn[3 * g + 1] + fn[3 * f + 2] * fn[3 * g + 2];
+      ang.push(Math.acos(Math.max(-1, Math.min(1, d))));
+    }
+  }
+  const E = A.length;
+  const start = new Uint32Array(V + 1);
+  for (let e = 0; e < E; e++) {
+    start[A[e] + 1]++;
+    start[B[e] + 1]++;
+  }
+  for (let v = 0; v < V; v++) start[v + 1] += start[v];
+  const fill = start.slice(0, V);
+  const list = new Uint32Array(2 * E);
+  for (let e = 0; e < E; e++) {
+    list[fill[A[e]]++] = e;
+    list[fill[B[e]]++] = e;
+  }
+  // bend per vertex
+  const vn = new Float32Array(V * 3);
+  for (let f = 0; f < pm.faceCount; f++) for (let c = 0; c < 3; c++) for (let k = 0; k < 3; k++) vn[3 * I[3 * f + c] + k] += fn[3 * f + k] * fa[f];
+  let bend = new Float32Array(V);
+  for (let v = 0; v < V; v++) {
+    const n0 = start[v], n1 = start[v + 1];
+    if (n1 === n0) continue;
+    let sx = 0, sy = 0, sz = 0, el = 0;
+    for (let k = n0; k < n1; k++) {
+      const e = list[k], w = A[e] === v ? B[e] : A[e];
+      sx += P[3 * w];
+      sy += P[3 * w + 1];
+      sz += P[3 * w + 2];
+      el += Math.hypot(P[3 * w] - P[3 * v], P[3 * w + 1] - P[3 * v + 1], P[3 * w + 2] - P[3 * v + 2]);
+    }
+    const c = n1 - n0;
+    const nl = Math.hypot(vn[3 * v], vn[3 * v + 1], vn[3 * v + 2]) || 1;
+    const d = (vn[3 * v] * (sx / c - P[3 * v]) + vn[3 * v + 1] * (sy / c - P[3 * v + 1]) + vn[3 * v + 2] * (sz / c - P[3 * v + 2])) / nl;
+    bend[v] = Math.abs(d) / (el / c || 1);
+  }
+  for (let it = 0; it < 2; it++) {
+    const next = new Float32Array(V);
+    for (let v = 0; v < V; v++) {
+      const n0 = start[v], n1 = start[v + 1];
+      if (n1 === n0) continue;
+      let acc = 0;
+      for (let k = n0; k < n1; k++) {
+        const e = list[k];
+        acc += bend[A[e] === v ? B[e] : A[e]];
+      }
+      next[v] = 0.5 * bend[v] + (0.5 * acc) / (n1 - n0);
+    }
+    bend = next;
+  }
+  const sample: number[] = [];
+  const step = Math.max(1, Math.floor(V / 20000));
+  for (let v = 0; v < V; v += step) sample.push(bend[v]);
+  sample.sort((x, y) => x - y);
+  const median = sample[Math.floor(sample.length / 2)] ?? 0;
+  const g: EdgeGraph = { a: Uint32Array.from(A), b: Uint32Array.from(B), start, list, bend, angle: Float32Array.from(ang), sharp: Math.max(0.01, median * 5) };
+  edgeGraphs.set(pm, g);
+  return g;
+}
+
+/** Work the slow lookups out ahead (edges, neighbours, the ray tree), so the first click is quick. */
+export function prepareCurveTools(pm: PaintMesh) {
+  edgeGraph(pm);
+  bvhOf(pm);
+}
+
+/**
+ * The closed line along the sharp edge or fold next to `p` (within `radius`): where an arm
+ * comes out of a sleeve, a head sits on a collar, a tower stands on its base. It follows the
+ * edge all the way round from the point of it nearest the click, keeping straight on where
+ * edges branch. Null when there is no such edge near or it doesn't come back round.
+ */
+export function traceEdgeLoop(pm: PaintMesh, p: V3, face: number, radius: number): SurfaceLine | null {
+  return traceCrease(pm, p, face, radius) ?? traceFold(pm, p, face, radius);
+}
+
+/** Along crisp edges (faces meeting at 18° or more): models built from shapes, low-poly models. */
+function traceCrease(pm: PaintMesh, p: V3, face: number, radius: number): SurfaceLine | null {
+  const g = edgeGraph(pm);
+  const P = pm.positions, I = pm.index, nb = pm.neighbours(), fn = pm.normals();
+  const MIN = (18 * Math.PI) / 180;
+  const vp = (v: number): V3 => [P[3 * v], P[3 * v + 1], P[3 * v + 2]];
+  const norm = (d: V3): V3 => {
+    const l = Math.hypot(...d) || 1;
+    return [d[0] / l, d[1] / l, d[2] / l];
+  };
+  const segDist = (a: V3, b: V3) => {
+    const d = sub(b, a);
+    const l2 = dot(d, d) || 1e-30;
+    const t = Math.max(0, Math.min(1, dot(sub(p, a), d) / l2));
+    return Math.hypot(a[0] + d[0] * t - p[0], a[1] + d[1] * t - p[1], a[2] + d[2] * t - p[2]);
+  };
+  let first = -1, best = 0;
+  {
+    const seen = new Set<number>([face]);
+    const queue = [face];
+    const seenEdge = new Set<number>();
+    while (queue.length && seen.size < 6000) {
+      const f = queue.shift()!;
+      for (let c = 0; c < 3; c++) {
+        const v = I[3 * f + c];
+        for (let k = g.start[v]; k < g.start[v + 1]; k++) {
+          const e = g.list[k];
+          if (seenEdge.has(e)) continue;
+          seenEdge.add(e);
+          if (g.angle[e] < MIN) continue;
+          const d = segDist(vp(g.a[e]), vp(g.b[e]));
+          if (d > radius) continue;
+          const sc = Math.min(g.angle[e], 1.2) * (1 - (0.7 * d) / radius);
+          if (sc > best) [best, first] = [sc, e];
+        }
+      }
+      for (let e = 0; e < 3; e++) {
+        const h = nb[3 * f + e];
+        if (h < 0 || seen.has(h)) continue;
+        const a = 3 * I[3 * h];
+        if (Math.hypot(P[a] - p[0], P[a + 1] - p[1], P[a + 2] - p[2]) > radius * 3) continue;
+        seen.add(h);
+        queue.push(h);
+      }
+    }
+  }
+  if (first < 0) return null;
+  const strength = g.angle[first];
+  const minAngle = Math.max(MIN * 0.7, strength * 0.35);
+  const path = [g.a[first], g.b[first]];
+  const onPath = new Map<number, number>([[path[0], 0], [path[1], 1]]);
+  let dir = norm(sub(vp(path[1]), vp(path[0])));
+  let cyc: number[] | null = null;
+  for (let steps = 0; steps < 200000 && !cyc; steps++) {
+    const v = path[path.length - 1], prev = path[path.length - 2];
+    let pick = -1, ps = -Infinity;
+    for (let k = g.start[v]; k < g.start[v + 1]; k++) {
+      const e = g.list[k];
+      const w = g.a[e] === v ? g.b[e] : g.a[e];
+      if (w === prev || g.angle[e] < minAngle) continue;
+      const at = onPath.get(w);
+      if (at !== undefined && (at > 2 || path.length < 4)) continue; // back onto the walk only to close it
+      const d = norm(sub(vp(w), vp(v)));
+      const align = dot(d, dir);
+      if (align < 0.2) continue;
+      const sc = align * 0.6 + (Math.min(g.angle[e], strength) / strength) * 0.4;
+      if (sc > ps) [ps, pick] = [sc, w];
+    }
+    if (pick < 0) return null;
+    const at = onPath.get(pick);
+    if (at !== undefined) {
+      cyc = path.slice(at);
+      break;
+    }
+    onPath.set(pick, path.length);
+    const d = norm(sub(vp(pick), vp(v)));
+    dir = norm([dir[0] * 0.5 + d[0], dir[1] * 0.5 + d[1], dir[2] * 0.5 + d[2]]);
+    path.push(pick);
+  }
+  if (!cyc || cyc.length < 3) return null;
+  return loopLine(pm, cyc, p, radius, 0);
+}
+
+/** A loop of vertices as a line on the surface (normals and colours from the faces round each). */
+function loopLine(pm: PaintMesh, cyc: number[], p: V3, radius: number, ease: number): SurfaceLine | null {
+  const P = pm.positions, vf = pm.vertexFaces(), fn = pm.normals();
+  const out: SurfaceLine = { pts: [], nrm: [], cols: [] };
+  const b = pm.bounds();
+  const lift = Math.min(0.1, Math.max(0.03, Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) * 0.0006));
+  let length = 0, near = Infinity;
+  for (let i = 0; i < cyc.length; i++) {
+    const v = cyc[i], q: V3 = [P[3 * v], P[3 * v + 1], P[3 * v + 2]];
+    near = Math.min(near, Math.hypot(...sub(q, p)));
+    length += Math.hypot(...sub(q, out.pts.length ? out.pts[out.pts.length - 1] : q));
+    const n: V3 = [0, 0, 0];
+    let f0 = -1;
+    for (let k = vf.start[v]; k < vf.start[v + 1]; k++) {
+      const f = vf.faces[k];
+      if (f0 < 0) f0 = f;
+      for (let c = 0; c < 3; c++) n[c] += fn[3 * f + c];
+    }
+    const l = Math.hypot(...n) || 1;
+    // a hair off the edge, into the open: right on it the cut would lie in a flat face that meets
+    // there (a tower standing on its base plate) and might not part the model
+    out.pts.push([q[0] + (n[0] / l) * lift, q[1] + (n[1] / l) * lift, q[2] + (n[2] / l) * lift]);
+    out.nrm.push([n[0] / l, n[1] / l, n[2] / l]);
+    out.cols.push(f0 >= 0 ? pm.faceColor[f0] ?? 0 : 0);
+  }
+  if (near > radius * 2 || length < radius * 4) return null;
+  if (!ease) return out;
+  return cleanStroke({ pts: [...out.pts, out.pts[0]], nrm: [...out.nrm, out.nrm[0]], cols: [...out.cols, out.cols[0]] }, ease, pm);
+}
+
+/** Along a soft fold of a finely sculpted model (an eye set into a head): vertices bent well above the rest. */
+function traceFold(pm: PaintMesh, p: V3, face: number, radius: number): SurfaceLine | null {
+  const g = edgeGraph(pm);
+  const P = pm.positions, I = pm.index, nb = pm.neighbours();
+  const vp = (v: number): V3 => [P[3 * v], P[3 * v + 1], P[3 * v + 2]];
+  const norm = (d: V3): V3 => {
+    const l = Math.hypot(...d) || 1;
+    return [d[0] / l, d[1] / l, d[2] / l];
+  };
+  const other = (e: number, v: number) => (g.a[e] === v ? g.b[e] : g.a[e]);
+  // the most bent vertex near the click (nearer counts more)
+  let first = -1, best = 0;
+  {
+    const seen = new Set<number>([face]);
+    const queue = [face];
+    const seenV = new Set<number>();
+    while (queue.length && seen.size < 20000) {
+      const f = queue.shift()!;
+      for (let c = 0; c < 3; c++) {
+        const v = I[3 * f + c];
+        if (seenV.has(v)) continue;
+        seenV.add(v);
+        if (g.bend[v] < g.sharp) continue;
+        const d = Math.hypot(...sub(vp(v), p));
+        if (d > radius) continue;
+        const sc = g.bend[v] * (1 - (0.6 * d) / radius);
+        if (sc > best) [best, first] = [sc, v];
+      }
+      for (let e = 0; e < 3; e++) {
+        const h = nb[3 * f + e];
+        if (h < 0 || seen.has(h)) continue;
+        const a = 3 * I[3 * h];
+        if (Math.hypot(P[a] - p[0], P[a + 1] - p[1], P[a + 2] - p[2]) > radius * 2) continue;
+        seen.add(h);
+        queue.push(h);
+      }
+    }
+  }
+  if (first < 0) return null;
+  // climb to the crest of the fold (the most bent vertex across it)
+  for (let k = 0; k < 20; k++) {
+    let up = -1, ub = g.bend[first];
+    for (let j = g.start[first]; j < g.start[first + 1]; j++) {
+      const w = other(g.list[j], first);
+      if (g.bend[w] > ub) [ub, up] = [g.bend[w], w];
+    }
+    if (up < 0) break;
+    first = up;
+  }
+  const strength = g.bend[first];
+  const floor = Math.max(g.sharp * 0.6, strength * 0.3); // a fold fades a little: keep to vertices about as bent
+  const walk = (dir0: V3 | null) => {
+    const path = [first];
+    const onPath = new Map<number, number>([[first, 0]]);
+    let dir = dir0;
+    for (let steps = 0; steps < 200000; steps++) {
+      const v = path[path.length - 1], prev = path.length > 1 ? path[path.length - 2] : -1;
+      let pick = -1, ps = -Infinity;
+      for (let j = g.start[v]; j < g.start[v + 1]; j++) {
+        const w = other(g.list[j], v);
+        if (w === prev || g.bend[w] < floor) continue;
+        const at = onPath.get(w);
+        if (at !== undefined && (at > 2 || path.length < 12)) continue; // back onto the walk only to close it
+        const d = norm(sub(vp(w), vp(v)));
+        const align = dir ? dot(d, dir) : 1;
+        if (align < 0.2) continue;
+        const sc = align * 0.5 + Math.min(1, g.bend[w] / strength) * 0.5;
+        if (sc > ps) [ps, pick] = [sc, w];
+      }
+      if (pick < 0) return null;
+      const at = onPath.get(pick);
+      if (at !== undefined) return path.slice(at);
+      onPath.set(pick, path.length);
+      const d = norm(sub(vp(pick), vp(v)));
+      dir = dir ? norm([dir[0] * 0.6 + d[0], dir[1] * 0.6 + d[1], dir[2] * 0.6 + d[2]]) : d;
+      path.push(pick);
+    }
+    return null;
+  };
+  const cyc = walk(null);
+  if (!cyc || cyc.length < 8) return null;
+  // the walk zig-zags across a broad fold from vertex to vertex: it is eased a little
+  return loopLine(pm, cyc, p, radius, radius);
+}
