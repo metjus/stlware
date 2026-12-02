@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import { PaintMesh, joinMeshes } from '../src/core/mesh';
 import { openEdges } from '../src/core/split';
-import { CreaseSnapper, OVERLAP_DEFAULTS, cutByCurve, fitCurve, heightAt, selfCrossing, type CurveFit } from '../src/core/curvecut';
+import { CreaseSnapper, OVERLAP_DEFAULTS, cleanStroke, cutByCurve, fitCurve, heightAt, selfCrossing, wrapLoop, type CurveFit } from '../src/core/curvecut';
 import type { V3 } from '../src/core/cap';
 
 /** A turned figurine round Z: body (r 15), neck (r 6, z 32..40), head (r 12). */
@@ -48,14 +48,16 @@ describe('curved cut', () => {
     expect(selfCrossing(fit.poly)).toBe(false);
   });
 
-  it('refuses a line that folds over itself', () => {
+  it('cuts the loop out of a line that crosses itself', () => {
     // a limaçon: a loop with a smaller loop inside it
     const eight: V3[] = Array.from({ length: 80 }, (_, i) => {
       const a = (i / 80) * Math.PI * 2;
       const r = 1 + 2 * Math.cos(a);
       return [10 * r * Math.cos(a), 10 * r * Math.sin(a), 0] as V3;
     });
-    expect(fitCurve(eight)).toBe('folds');
+    const fit = fitCurve(eight) as CurveFit;
+    expect(typeof fit).toBe('object');
+    expect(selfCrossing(fit.poly)).toBe(false);
     expect(fitCurve([[0, 0, 0], [0.1, 0, 0]])).toBe('short');
   });
 
@@ -122,5 +124,38 @@ describe('curved cut', () => {
     expect(Math.abs(q![2] - 28)).toBeLessThan(0.8);
     // middle of the flat-ish head side, far from any edge: nothing
     expect(s.snap([12, 0, 51], 2)).toBeNull();
+  });
+
+  it('wraps a line round the neck with one click', () => {
+    const pm = figurine();
+    // a face on the neck, facing -Y
+    let face = -1;
+    const P = pm.positions, I = pm.index, fn = pm.normals();
+    for (let f = 0; f < pm.faceCount && face < 0; f++) {
+      const z = (P[3 * I[3 * f] + 2] + P[3 * I[3 * f + 1] + 2] + P[3 * I[3 * f + 2] + 2]) / 3;
+      if (z > 34 && z < 38 && fn[3 * f + 1] < -0.95) face = f;
+    }
+    expect(face).toBeGreaterThanOrEqual(0);
+    const a = 3 * I[3 * face], b = 3 * I[3 * face + 1], c = 3 * I[3 * face + 2];
+    const p: V3 = [(P[a] + P[b] + P[c]) / 3, (P[a + 1] + P[b + 1] + P[c + 1]) / 3, 36];
+    const loop = wrapLoop(pm, p, face)!;
+    expect(loop).not.toBeNull();
+    for (const q of loop.pts) {
+      expect(q[2]).toBeCloseTo(36, 3); // level, through the click
+      expect(Math.hypot(q[0], q[1])).toBeLessThan(6.01);
+    }
+    expect(typeof fitCurve(loop.pts)).toBe('object');
+  });
+
+  it('smooths a shaky stroke and takes out jags', () => {
+    // along X with a wobble and a spike going back
+    const pts: V3[] = [];
+    for (let i = 0; i <= 60; i++) pts.push([i * 0.5, 0.4 * Math.sin((i * 0.5 * 2 * Math.PI) / 3), 0]);
+    pts.splice(30, 0, [10, 0, 0]); // back by 5 mm: a jag
+    const s = cleanStroke({ pts, nrm: pts.map(() => [0, 0, 1] as V3), cols: pts.map(() => 0) }, 4);
+    for (let i = 1; i < s.pts.length; i++) expect(s.pts[i][0]).toBeGreaterThan(s.pts[i - 1][0] - 1e-9); // never goes back
+    const inner = s.pts.slice(3, -3);
+    expect(Math.max(...inner.map((q) => Math.abs(q[1])))).toBeLessThan(0.15); // the wobble is gone
+    for (const [a, b] of [[s.pts[0], pts[0]], [s.pts[s.pts.length - 1], pts[pts.length - 1]]]) for (let k = 0; k < 3; k++) expect(a[k]).toBeCloseTo(b[k], 6);
   });
 });

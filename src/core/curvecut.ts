@@ -101,6 +101,39 @@ export function selfCrossing(poly: P2[]): boolean {
   return false;
 }
 
+/**
+ * Cuts the loops out of a closed polygon that crosses itself: where two of its segments
+ * cross, the shorter of the two pieces between them goes. Heights go with their points.
+ */
+export function untangle(poly: P2[], heights: number[]): [P2[], number[]] {
+  let P = poly.slice(), H = heights.slice();
+  for (let guard = 0; guard < 400 && P.length >= 4; guard++) {
+    const n = P.length;
+    let found: [number, number] | null = null;
+    outer: for (let i = 0; i < n; i++) {
+      for (let j = i + 2; j < n; j++) {
+        if (i === 0 && j === n - 1) continue;
+        if (segsCross(P[i], P[(i + 1) % n], P[j], P[(j + 1) % n])) {
+          found = [i, j];
+          break outer;
+        }
+      }
+    }
+    if (!found) break;
+    const [i, j] = found;
+    // inside piece: points i+1..j; outside piece: j+1..i (round the end)
+    const inner = j - i, outerCount = n - inner;
+    if (inner <= outerCount) {
+      P.splice(i + 1, inner);
+      H.splice(i + 1, inner);
+    } else {
+      P = P.slice(i + 1, j + 1);
+      H = H.slice(i + 1, j + 1);
+    }
+  }
+  return [P, H];
+}
+
 /** The plane that fits the closed line and the line's heights over it. */
 export function fitCurve(points: V3[]): CurveFit | FitError {
   if (points.length < 3) return 'short';
@@ -142,7 +175,20 @@ export function fitCurve(points: V3[]): CurveFit | FitError {
     poly = poly.reverse();
     heights = heights.reverse();
   }
-  if (selfCrossing(poly)) return 'folds';
+  // a jag or a little loop (a shaky hand, snapping to and fro) is cut out instead of refused
+  if (selfCrossing(poly)) {
+    [poly, heights] = untangle(poly, heights);
+    if (poly.length < 12 || selfCrossing(poly)) return 'folds';
+    let a2 = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const p = poly[i], q = poly[(i + 1) % poly.length];
+      a2 += p[0] * q[1] - q[0] * p[1];
+    }
+    if (a2 < 0) {
+      poly = poly.reverse();
+      heights = heights.reverse();
+    }
+  }
   // a light smoothing of the heights: a line snapped back and forth between a crease and the
   // surface next to it would make the surface needlessly steep
   const hs = heights.slice();
@@ -151,6 +197,14 @@ export function fitCurve(points: V3[]): CurveFit | FitError {
 }
 
 const bvhs = new WeakMap<PaintMesh, MeshBVH>();
+function bvhOf(pm: PaintMesh): MeshBVH {
+  let bvh = bvhs.get(pm);
+  if (!bvh) {
+    bvh = makeBvh(pm.positions, pm.index);
+    bvhs.set(pm, bvh);
+  }
+  return bvh;
+}
 
 /**
  * Where strokes leave a gap (the model was turned between them, or the line closes back to
@@ -161,11 +215,7 @@ const bvhs = new WeakMap<PaintMesh, MeshBVH>();
  */
 export function bridgeGaps(pm: PaintMesh, pts: V3[], cols: number[], maxGap: number): { pts: V3[]; cols: number[] } {
   if (pts.length < 2) return { pts, cols };
-  let bvh = bvhs.get(pm);
-  if (!bvh) {
-    bvh = makeBvh(pm.positions, pm.index);
-    bvhs.set(pm, bvh);
-  }
+  const bvh = bvhOf(pm);
   const c: V3 = [0, 0, 0];
   for (const p of pts) for (let k = 0; k < 3; k++) c[k] += p[k] / pts.length;
   const out: V3[] = [], oc: number[] = [];
@@ -195,6 +245,8 @@ export function bridgeGaps(pm: PaintMesh, pts: V3[], cols: number[], maxGap: num
         if (back && back.distance < l) hit = back;
         else if (!hit) continue;
       }
+      // far beyond the gap (out through a base plate the line stands on): a spike, keep the straight piece
+      if (hit.distance > len * 0.75) continue;
       out.push([hit.point.x, hit.point.y, hit.point.z]);
       oc.push(hit.faceIndex != null ? pm.faceColor[hit.faceIndex] ?? 0 : 0);
     }
@@ -631,4 +683,246 @@ export class CreaseSnapper {
     }
     return best;
   }
+}
+
+/** A line on the model: points with the surface normal and the face colour under each. */
+export interface SurfaceLine {
+  pts: V3[];
+  nrm: V3[];
+  cols: number[];
+}
+
+/**
+ * The closed line round the model through `p` (on face `face`), as one click draws it: the
+ * model is sliced by planes through the point that stand across the surface there, and the
+ * shortest loop that goes round wins (round a neck, round a leg, round the foot of a tower
+ * on its base). A level loop is preferred where it is about as short. Null when no plane
+ * gives a clean loop (open or broken mesh).
+ */
+export function wrapLoop(pm: PaintMesh, p: V3, face: number): SurfaceLine | null {
+  const P = pm.positions, I = pm.index, nb = pm.neighbours(), fn = pm.normals();
+  const b = pm.bounds();
+  const diag = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]);
+  const delta = Math.max(0.2, diag * 0.002);
+  const centroid = (f: number): V3 => {
+    const a = 3 * I[3 * f], c = 3 * I[3 * f + 1], e = 3 * I[3 * f + 2];
+    return [(P[a] + P[c] + P[e]) / 3, (P[a + 1] + P[c + 1] + P[e + 1]) / 3, (P[a + 2] + P[c + 2] + P[e + 2]) / 3];
+  };
+  const dist = (q: V3) => Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]);
+  const tri = new THREE.Triangle(), probe = new THREE.Vector3(...p), tmp = new THREE.Vector3();
+  const faceDist = (f: number) => {
+    const a = 3 * I[3 * f], c = 3 * I[3 * f + 1], e = 3 * I[3 * f + 2];
+    tri.a.set(P[a], P[a + 1], P[a + 2]);
+    tri.b.set(P[c], P[c + 1], P[c + 2]);
+    tri.c.set(P[e], P[e + 1], P[e + 2]);
+    return tri.closestPointToPoint(probe, tmp).distanceTo(probe);
+  };
+  // the faces round the point (a crease point sees both sides of the crease)
+  const near: number[] = [];
+  {
+    const R = Math.max(delta * 4, diag * 0.01);
+    const seen = new Set<number>([face]);
+    const queue = [face];
+    while (queue.length && near.length < 4000) {
+      const f = queue.shift()!;
+      near.push(f);
+      for (let e = 0; e < 3; e++) {
+        const g = nb[3 * f + e];
+        if (g < 0 || seen.has(g)) continue;
+        seen.add(g);
+        if (faceDist(g) < R) queue.push(g);
+      }
+    }
+  }
+  const normalsNear: V3[] = [];
+  for (const f of near) {
+    const n: V3 = [fn[3 * f], fn[3 * f + 1], fn[3 * f + 2]];
+    if (!normalsNear.some((m) => dot(m, n) > 0.985)) normalsNear.push(n);
+    if (normalsNear.length > 24) break;
+  }
+  // plane normals: level first, then the upper half of a sphere of directions
+  const dirs: { n: V3; bias: number }[] = [{ n: [0, 0, 1], bias: 0.6 }, { n: [1, 0, 0], bias: 0.93 }, { n: [0, 1, 0], bias: 0.93 }];
+  const count = 160;
+  for (let k = 0; k < count; k++) {
+    const z = 1 - (k + 0.5) / count; // 1 .. 0: upper hemisphere
+    const r = Math.sqrt(1 - z * z), phi = k * 2.399963229728653;
+    dirs.push({ n: [r * Math.cos(phi), r * Math.sin(phi), z], bias: 1 });
+  }
+  // the plane must stand across the surface at the point (on at least one side of a crease)
+  const across = (n: V3) => normalsNear.some((m) => Math.abs(dot(m, n)) < 0.4);
+
+  const slice = (n: V3, d: number): SurfaceLine | null => {
+    const side = (v: number) => P[3 * v] * n[0] + P[3 * v + 1] * n[1] + P[3 * v + 2] * n[2] - d >= 0;
+    const straddles = (f: number) => {
+      const s0 = side(I[3 * f]), s1 = side(I[3 * f + 1]), s2 = side(I[3 * f + 2]);
+      return s0 !== s1 || s1 !== s2;
+    };
+    let start = -1, bd = Infinity;
+    for (const f of near) {
+      if (!straddles(f)) continue;
+      const dd = faceDist(f);
+      if (dd < bd) [bd, start] = [dd, f];
+    }
+    if (start < 0) return null;
+    const cross = (f: number, e: number): V3 => {
+      const a = I[3 * f + e], c = I[3 * f + ((e + 1) % 3)];
+      const da = P[3 * a] * n[0] + P[3 * a + 1] * n[1] + P[3 * a + 2] * n[2] - d;
+      const dc = P[3 * c] * n[0] + P[3 * c + 1] * n[1] + P[3 * c + 2] * n[2] - d;
+      const t = da === dc ? 0.5 : da / (da - dc);
+      return [P[3 * a] + (P[3 * c] - P[3 * a]) * t, P[3 * a + 1] + (P[3 * c + 1] - P[3 * a + 1]) * t, P[3 * a + 2] + (P[3 * c + 2] - P[3 * a + 2]) * t];
+    };
+    const crossing = (f: number) => {
+      const out: number[] = [];
+      for (let e = 0; e < 3; e++) if (side(I[3 * f + e]) !== side(I[3 * f + ((e + 1) % 3)])) out.push(e);
+      return out;
+    };
+    const out: SurfaceLine = { pts: [], nrm: [], cols: [] };
+    let f = start, exit = crossing(start)[0];
+    for (let steps = 0; steps < 400000; steps++) {
+      out.pts.push(cross(f, exit));
+      out.nrm.push([fn[3 * f], fn[3 * f + 1], fn[3 * f + 2]]);
+      out.cols.push(pm.faceColor[f] ?? 0);
+      const a = I[3 * f + exit], c = I[3 * f + ((exit + 1) % 3)];
+      const g = nb[3 * f + exit];
+      if (g < 0) return null;
+      if (g === start) return out;
+      const es = crossing(g);
+      if (es.length !== 2) return null;
+      const entry = es.find((e) => {
+        const x = I[3 * g + e], y = I[3 * g + ((e + 1) % 3)];
+        return (x === a && y === c) || (x === c && y === a);
+      });
+      if (entry === undefined) return null;
+      exit = es[0] === entry ? es[1] : es[0];
+      f = g;
+    }
+    return null;
+  };
+  const length = (l: SurfaceLine) => {
+    let s = 0;
+    for (let i = 0; i < l.pts.length; i++) {
+      const a = l.pts[i], c = l.pts[(i + 1) % l.pts.length];
+      s += Math.hypot(c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+    }
+    return s;
+  };
+  // how thick the model is under the point: a loop that goes round it spans about that much
+  // (a plane only clipping a corner next to the point gives a small loop that doesn't)
+  let thick = 0;
+  const hitN: V3 = [fn[3 * face], fn[3 * face + 1], fn[3 * face + 2]];
+  {
+    const m = hitN;
+    const ray = new THREE.Ray(new THREE.Vector3(p[0] - m[0] * 1e-3, p[1] - m[1] * 1e-3, p[2] - m[2] * 1e-3), new THREE.Vector3(-m[0], -m[1], -m[2]));
+    const hits = bvhOf(pm).raycast(ray, THREE.DoubleSide).filter((h) => h.distance > 1e-3).sort((x, y) => x.distance - y.distance);
+    if (hits.length) thick = hits[0].distance;
+  }
+  const span = (l: SurfaceLine) => {
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const q of l.pts) for (let k = 0; k < 3; k++) [lo[k], hi[k]] = [Math.min(lo[k], q[k]), Math.max(hi[k], q[k])];
+    return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  };
+  let best: SurfaceLine | null = null, bestScore = Infinity;
+  for (const { n, bias } of dirs) {
+    if (!across(n)) continue;
+    const d0 = dot(n, p);
+    // right on the plane a flat face can lie in it (the top of a base plate): try just above and below too
+    for (const [off, pen] of [[0, 1], [delta, 1.08], [-delta, 1.08]]) {
+      const l = slice(n, d0 + off);
+      if (!l || l.pts.length < 6) continue;
+      const len = length(l);
+      if (len < Math.max(delta * 20, thick * 2) || span(l) < thick * 0.7) continue; // a crumb, a clipped corner
+      // planes standing straight across the surface first, then short loops, level ones most of all
+      const score = len * bias * pen * (1 + 1.5 * Math.abs(dot(n, hitN)));
+      if (score < bestScore) [bestScore, best] = [score, l];
+    }
+  }
+  if (!best) return null;
+  // fine meshes give a point per triangle: thin them to a sensible spacing
+  const step = Math.max(0.2, length(best) / 600);
+  const thin: SurfaceLine = { pts: [], nrm: [], cols: [] };
+  for (let i = 0; i < best.pts.length; i++) {
+    const last = thin.pts[thin.pts.length - 1];
+    const q = best.pts[i];
+    if (last && Math.hypot(q[0] - last[0], q[1] - last[1], q[2] - last[2]) < step) continue;
+    thin.pts.push(q);
+    thin.nrm.push(best.nrm[i]);
+    thin.cols.push(best.cols[i]);
+  }
+  return thin;
+}
+
+/**
+ * Tidies a hand-drawn stroke so it comes out smooth whatever the hand did: back-and-forth
+ * jags are taken out, then the line is averaged over `window` mm (a few pixels on screen at
+ * the zoom it was drawn at) and put back onto the surface. The ends stay where they were.
+ */
+export function cleanStroke(s: SurfaceLine, window: number, pm?: PaintMesh): SurfaceLine {
+  let { pts, nrm, cols } = s;
+  if (pts.length < 3) return s;
+  pts = pts.slice();
+  nrm = nrm.slice();
+  cols = cols.slice();
+  for (let changed = true, guard = 0; changed && guard < 50; guard++) {
+    changed = false;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+      const u = sub(b, a), v = sub(c, b);
+      const lu = Math.hypot(...u), lv = Math.hypot(...v);
+      // turns back on itself (more than ~115°): a jag
+      if (lu < 1e-9 || lv < 1e-9 || dot(u, v) / (lu * lv) < -0.42) {
+        pts.splice(i, 1);
+        nrm.splice(i, 1);
+        cols.splice(i, 1);
+        changed = true;
+        i--;
+      }
+    }
+  }
+  if (pts.length < 3 || !(window > 0)) return { pts, nrm, cols };
+  // even spacing, a quarter of the window
+  const arc = [0];
+  for (let i = 1; i < pts.length; i++) arc.push(arc[i - 1] + Math.hypot(...sub(pts[i], pts[i - 1])));
+  const total = arc[arc.length - 1];
+  const step = Math.max(total / 2000, window / 4);
+  const count = Math.max(2, Math.round(total / step) + 1);
+  const ep: V3[] = [], en: V3[] = [], ec: number[] = [];
+  for (let k = 0, i = 0; k < count; k++) {
+    const at = (total * k) / (count - 1);
+    while (i < pts.length - 2 && arc[i + 1] < at) i++;
+    const t = arc[i + 1] > arc[i] ? Math.min(1, Math.max(0, (at - arc[i]) / (arc[i + 1] - arc[i]))) : 0;
+    const a = pts[i], b = pts[i + 1];
+    ep.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+    const j = t < 0.5 ? i : i + 1;
+    en.push(nrm[j]);
+    ec.push(cols[j]);
+  }
+  // moving average (narrower near the ends, which stay put)
+  const half = 2;
+  let cur = ep;
+  for (let it = 0; it < 4; it++) {
+    const next = cur.map((p) => p.slice() as V3);
+    for (let i = 1; i < cur.length - 1; i++) {
+      const h = Math.min(half, i, cur.length - 1 - i);
+      const acc: V3 = [0, 0, 0];
+      for (let k = -h; k <= h; k++) for (let c = 0; c < 3; c++) acc[c] += cur[i + k][c] / (2 * h + 1);
+      next[i] = acc;
+    }
+    cur = next;
+  }
+  if (pm) {
+    const bvh = bvhOf(pm);
+    const target = new THREE.Vector3();
+    const info = { point: new THREE.Vector3(), distance: 0, faceIndex: 0 };
+    const fn = pm.normals();
+    for (let i = 1; i < cur.length - 1; i++) {
+      target.set(...cur[i]);
+      const hit = bvh.closestPointToPoint(target, info);
+      if (!hit) continue;
+      cur[i] = [hit.point.x, hit.point.y, hit.point.z];
+      const f = hit.faceIndex;
+      en[i] = [fn[3 * f], fn[3 * f + 1], fn[3 * f + 2]];
+      ec[i] = pm.faceColor[f] ?? ec[i];
+    }
+  }
+  return { pts: cur, nrm: en, cols: ec };
 }

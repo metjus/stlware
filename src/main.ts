@@ -17,7 +17,7 @@ import { FILAMENTS } from './core/filaments';
 import { Viewer, MAX_COLOURS, type Hit } from './viewer';
 import { anglesOfNormal, cutByPlane, inSection, normalFromAngles, planeFrame, planeSections, roomAt, sectionPole, type CutPlane, type CutResult, type P2, type Section } from './core/planecut';
 import type { V3 } from './core/cap';
-import { CreaseSnapper, OVERLAP_DEFAULTS, bridgeGaps, curveCutterMesh, cutByCurve, fitCurve, type CurveFit, type OverlapOptions } from './core/curvecut';
+import { CreaseSnapper, OVERLAP_DEFAULTS, bridgeGaps, cleanStroke, curveCutterMesh, cutByCurve, fitCurve, wrapLoop, type CurveFit, type OverlapOptions } from './core/curvecut';
 import earcut from 'earcut';
 import { t, applyStatic } from './i18n';
 import { track } from './analytics';
@@ -69,7 +69,7 @@ function loadSettings() {
     minThickness: 0, cutOffGap: 0, keepUncut: true,
     mergeSame: true, colourTolerance: 0.02, partsFormat: 'stl', explode: 0,
     connOn: false, connSize: 4, connLength: 4, connTol: 0.2, connChamfer: 0.5, connChamferAngle: 45, connPegOn: 'body', connPlace: 'auto', splitMode: 'plane', cutPegSide: 'below',
-    curveSnap: true, overlapStyle: 'plug', overlapDepth: 3, overlapWall: 1.5, overlapWidth: 1.2, overlapGap: 0.15, overlapSide: 'below',
+    curveSnapEdges: false, overlapStyle: 'plug', overlapDepth: 3, overlapWall: 1.5, overlapWidth: 1.2, overlapGap: 0.15, overlapSide: 'below',
   };
   try {
     const saved = JSON.parse(localStorage.getItem('stlware.settings') || '{}');
@@ -567,7 +567,7 @@ function setTool(tool: Tool) {
 
 function updateHint() {
   const map: Record<Tool, string> = { brush: t.hintBrush, eraser: t.hintBrush, fill: t.hintFill, smooth: t.hintSmooth, navigate: t.hintNavigate };
-  $('hint').textContent = !state.mesh ? '' : placing() ? t.hintPlace : cutActive() ? t.hintCut : curveActive() ? t.hintCurve : map[activeTool()];
+  $('hint').textContent = !state.mesh ? '' : placing() ? t.hintPlace : cutActive() ? t.hintCut : curveActive() ? (curve.line.length ? t.hintCurveEdit : t.hintCurve) : map[activeTool()];
 }
 
 function updateUndo() {
@@ -1801,13 +1801,17 @@ interface Stroke {
 const curve = {
   /** The strokes in line order (the line closes from the last point back to the first). */
   line: [] as Stroke[],
-  /** Strokes in the order they were drawn (Undo stroke takes the last one off). */
-  history: [] as Stroke[],
-  redo: [] as { stroke: Stroke; at: number }[],
+  /** The line before each change (Undo takes the last one back). */
+  history: [] as Stroke[][],
+  redo: [] as Stroke[][],
   drawing: null as Stroke | null,
+  /** While drawing: the line is on an edge (it stays there until the cursor moves well away). */
+  snapped: false,
+  /** Where the press started (a press that hardly moves is a click: the line wraps round there). */
+  down: null as { x: number; y: number; raw: { p: V3; face: number } } | null,
   /** The mesh the line was drawn on; a line drawn on an earlier mesh comes back with it (undo of a cut). */
   mesh: null as PaintMesh | null,
-  saved: new Map<PaintMesh, { line: Stroke[]; history: Stroke[] }>(),
+  saved: new Map<PaintMesh, { line: Stroke[]; history: Stroke[][] }>(),
   snapper: null as { mesh: PaintMesh; s: CreaseSnapper } | null,
   fit: null as CurveFit | 'short' | 'folds' | null,
   previewSeq: 0,
@@ -1894,7 +1898,7 @@ function scheduleCurvePreview(delay = 120) {
 /** Text and buttons of the curved cut page. */
 function renderCurve() {
   if (settings.splitMode !== 'curve') return;
-  ($('curveSnap') as HTMLInputElement).checked = !!settings.curveSnap;
+  ($('curveSnap') as HTMLInputElement).checked = !!settings.curveSnapEdges;
   const pts = linePoints();
   let len = 0;
   for (let i = 0; i < pts.length; i++) {
@@ -1902,7 +1906,7 @@ function renderCurve() {
     len += Math.hypot(c[0] - a[0], c[1] - a[1], c[2] - a[2]);
   }
   const info = $('curveInfo');
-  info.textContent = !pts.length ? t.curveEmpty : curve.fit === 'folds' ? t.curveFolds : t.curveInfo(curve.line.length, len);
+  info.textContent = !pts.length ? t.curveEmpty : curve.fit === 'folds' ? t.curveFolds : t.curveInfo(len);
   info.classList.toggle('warn', curve.fit === 'folds');
   ($('curveUndo') as HTMLButtonElement).disabled = !curve.history.length;
   ($('curveClear') as HTMLButtonElement).disabled = !curve.line.length;
@@ -1929,37 +1933,129 @@ function snapperFor(m: PaintMesh) {
 }
 
 /** A point of the line under the cursor (snapped to a crease near it unless Alt or snapping is off). */
-function curvePoint(e: PointerEvent): { p: V3; n: V3; col: number } | null {
+function curvePoint(e: PointerEvent, snap = true): { p: V3; n: V3; col: number; face: number } | null {
   const hit = viewer.raycast(e.clientX, e.clientY);
   if (!hit) return null;
   let p: V3 = [hit.point.x, hit.point.y, hit.point.z];
-  if (settings.curveSnap && !e.altKey) {
-    const radius = 14 / Math.max(1e-6, viewer.pixelsPerMm(hit.point));
-    const q = snapperFor(state.mesh!).snap(p, radius);
+  if (snap && settings.curveSnapEdges && !e.altKey) {
+    // on an edge the line stays on it until the cursor goes well away, and off it until the
+    // cursor comes close: no hopping on and off (the jagged line), and never back the way it came
+    const s = curve.drawing;
+    const px = Math.max(1e-6, viewer.pixelsPerMm(hit.point));
+    const radius = (s ? (curve.snapped ? 16 : 8) : 12) / px;
+    let q = snapperFor(state.mesh!).snap(p, radius);
+    if (q && s && s.pts.length) {
+      const last = s.pts[s.pts.length - 1];
+      const moved = [p[0] - last[0], p[1] - last[1], p[2] - last[2]];
+      const went = [q[0] - last[0], q[1] - last[1], q[2] - last[2]];
+      if (moved[0] * went[0] + moved[1] * went[1] + moved[2] * went[2] < 0) q = null;
+    }
+    if (s) curve.snapped = !!q;
     if (q) p = q;
   }
-  return { p, n: [hit.normal.x, hit.normal.y, hit.normal.z], col: state.mesh!.faceColor[hit.face] ?? 0 };
+  return { p, n: [hit.normal.x, hit.normal.y, hit.normal.z], col: state.mesh!.faceColor[hit.face] ?? 0, face: hit.face };
 }
 
-/** A finished stroke joins the line where it fits best: after its end or before its start, either way round. */
-function addStroke(s: Stroke) {
+const dist3 = (a: V3, c: V3) => Math.hypot(a[0] - c[0], a[1] - c[1], a[2] - c[2]);
+
+/** Remember the line as it is, before a change (for Undo). */
+function pushHistory() {
+  curve.history.push(curve.line.slice());
+  if (curve.history.length > 60) curve.history.shift();
+  curve.redo = [];
+}
+
+/** One click: the line wraps round the model through that point. */
+function wrapAt(p: V3, face: number) {
+  const loop = wrapLoop(state.mesh!, p, face);
+  if (!loop) {
+    toast(t.curveWrapFailed, true);
+    drawCurve();
+    return;
+  }
+  pushHistory();
+  curve.line = [loop];
+  curveChanged();
+}
+
+/** Mean distance from points of `s` to the polyline `arc`. */
+function arcDistance(s: V3[], arc: V3[]) {
+  const segD = (p: V3, a: V3, c: V3) => {
+    const d = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] || 1e-30;
+    const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1] + (p[2] - a[2]) * d[2]) / l2));
+    return Math.hypot(a[0] + d[0] * t - p[0], a[1] + d[1] * t - p[1], a[2] + d[2] * t - p[2]);
+  };
+  const step = Math.max(1, Math.floor(s.length / 24));
+  let sum = 0, n = 0;
+  for (let k = 0; k < s.length; k += step) {
+    let best = arc.length === 1 ? dist3(s[k], arc[0]) : Infinity;
+    for (let i = 0; i + 1 < arc.length; i++) best = Math.min(best, segD(s[k], arc[i], arc[i + 1]));
+    sum += best;
+    n++;
+  }
+  return n ? sum / n : Infinity;
+}
+
+/**
+ * A finished stroke. Starting and ending on the line, it redraws the part of the line it runs
+ * along; otherwise it carries the line on (after its end or before its start, either way round).
+ */
+function addStroke(raw: Stroke) {
+  // smoothed over ~30 px on screen: a shaky hand never makes a jagged line
+  const px = Math.max(1e-6, viewer.pixelsPerMm(new THREE.Vector3(...raw.pts[0])));
+  const s = cleanStroke(raw, 30 / px, state.mesh!);
   const line = linePoints();
+  pushHistory();
+  if (line.length >= 3 && s.pts.length >= 2) {
+    const a = s.pts[0], z = s.pts[s.pts.length - 1];
+    const tol = 28 / Math.max(1e-6, viewer.pixelsPerMm(new THREE.Vector3(...a)));
+    const nearest = (q: V3) => {
+      let bi = 0, bd = Infinity;
+      line.forEach((p, i) => {
+        const d = dist3(p, q);
+        if (d < bd) [bd, bi] = [d, i];
+      });
+      return { i: bi, d: bd };
+    };
+    const na = nearest(a), nz = nearest(z);
+    if (na.d < tol && nz.d < tol && na.i !== nz.i) {
+      const n = line.length;
+      const nrm = curve.line.flatMap((x) => x.nrm), cols = lineColours();
+      const arc = (from: number, to: number) => {
+        const out: number[] = [];
+        for (let k = from; ; k = (k + 1) % n) {
+          out.push(k);
+          if (k === to) break;
+        }
+        return out;
+      };
+      const ij = arc(na.i, nz.i), ji = arc(nz.i, na.i);
+      // the stroke replaces the part of the line it runs along
+      const replaceIJ = arcDistance(s.pts, ij.map((k) => line[k])) <= arcDistance(s.pts, ji.map((k) => line[k]));
+      const idx = (replaceIJ ? ji : ij).slice(1, -1);
+      const add = replaceIJ ? s : { pts: s.pts.slice().reverse(), nrm: s.nrm.slice().reverse(), cols: s.cols.slice().reverse() };
+      curve.line = [{
+        pts: [...idx.map((k) => line[k]), ...add.pts],
+        nrm: [...idx.map((k) => nrm[k]), ...add.nrm],
+        cols: [...idx.map((k) => cols[k]), ...add.cols],
+      }];
+      curveChanged();
+      return;
+    }
+  }
   if (line.length) {
-    const d = (a: V3, c: V3) => Math.hypot(a[0] - c[0], a[1] - c[1], a[2] - c[2]);
     const first = line[0], last = line[line.length - 1];
     const a = s.pts[0], z = s.pts[s.pts.length - 1];
-    const options = [d(last, a), d(last, z), d(first, z), d(first, a)];
+    const options = [dist3(last, a), dist3(last, z), dist3(first, z), dist3(first, a)];
     const best = options.indexOf(Math.min(...options));
     if (best === 1 || best === 3) {
       s.pts.reverse();
       s.nrm.reverse();
       s.cols.reverse();
     }
-    if (best >= 2) curve.line.unshift(s);
-    else curve.line.push(s);
-  } else curve.line.push(s);
-  curve.history.push(s);
-  curve.redo = [];
+    curve.line = best >= 2 ? [s, ...curve.line] : [...curve.line, s];
+  } else curve.line = [s];
   curveChanged();
 }
 
@@ -1969,22 +2065,22 @@ function curveChanged() {
   drawCurve(true);
   renderCurve();
   updateUndo();
+  updateHint();
 }
 
 function undoStroke() {
-  const s = curve.history.pop();
-  if (!s) return;
-  const at = curve.line.indexOf(s);
-  curve.line.splice(at, 1);
-  curve.redo.push({ stroke: s, at });
+  const prev = curve.history.pop();
+  if (!prev) return;
+  curve.redo.push(curve.line);
+  curve.line = prev;
   curveChanged();
 }
 
 function redoStroke() {
-  const r = curve.redo.pop();
-  if (!r) return;
-  curve.line.splice(Math.min(r.at, curve.line.length), 0, r.stroke);
-  curve.history.push(r.stroke);
+  const next = curve.redo.pop();
+  if (!next) return;
+  curve.history.push(curve.line);
+  curve.line = next;
   curveChanged();
 }
 
@@ -1999,7 +2095,9 @@ canvas.addEventListener(
     const focused = document.activeElement as HTMLElement | null;
     if (focused && focused !== document.body && focused.matches('input, select, textarea')) focused.blur();
     canvas.setPointerCapture(e.pointerId);
+    curve.snapped = false;
     curve.drawing = { pts: [pt.p], nrm: [pt.n], cols: [pt.col] };
+    curve.down = { x: e.clientX, y: e.clientY, raw: curvePoint(e, false)! };
     drawCurve();
   },
   { capture: true },
@@ -2009,10 +2107,6 @@ canvas.addEventListener('pointermove', (e) => {
   if (!curve.drawing) {
     if (e.buttons) return;
     const hit = viewer.raycast(e.clientX, e.clientY);
-    if (hit && settings.curveSnap && !e.altKey) {
-      const pt = curvePoint(e);
-      if (pt) hit.point.set(...pt.p);
-    }
     viewer.showRing(hit, hit ? 6 / Math.max(1e-6, viewer.pixelsPerMm(hit.point)) : 0, '#ff3b1f');
     return;
   }
@@ -2028,10 +2122,20 @@ canvas.addEventListener('pointermove', (e) => {
   viewer.showRing(null, 0);
   drawCurve();
 });
-const endCurveStroke = () => {
+const endCurveStroke = (e: PointerEvent) => {
   const s = curve.drawing;
   if (!s) return;
   curve.drawing = null;
+  const down = curve.down;
+  curve.down = null;
+  if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 6 && s.pts.length <= 2) {
+    wrapAt(down.raw.p, down.raw.face);
+    return;
+  }
+  if (s.pts.length < 2) {
+    drawCurve();
+    return;
+  }
   addStroke(s);
 };
 canvas.addEventListener('pointerup', endCurveStroke);
@@ -2076,7 +2180,7 @@ async function runCurveCut() {
 
 function bindCurve() {
   ($('curveSnap') as HTMLInputElement).onchange = (e) => {
-    settings.curveSnap = (e.target as HTMLInputElement).checked;
+    settings.curveSnapEdges = (e.target as HTMLInputElement).checked;
     saveSettings();
   };
   $('curveUndo').onclick = () => {
@@ -2085,9 +2189,8 @@ function bindCurve() {
   };
   $('curveClear').onclick = () => {
     if (!curve.line.length) return;
+    pushHistory();
     curve.line = [];
-    curve.history = [];
-    curve.redo = [];
     curveChanged();
   };
   $('curveCutBtn').onclick = () => runCurveCut();
